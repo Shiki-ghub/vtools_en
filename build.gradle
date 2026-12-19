@@ -1,33 +1,23 @@
-// Top-level build file where you can add configuration options common to all sub-projects/modules.
-
+// Top-level build file for FPS Lite (lightweight read-only fork of Scene/vtools_en)
 buildscript {
     ext.kotlin_version = '2.0.21'
     repositories {
-        // maven{ url 'http://maven.aliyun.com/nexus/content/groups/public/'}
         google()
         mavenCentral()
     }
     dependencies {
         classpath 'com.android.tools.build:gradle:9.0.0'
         classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
-        classpath "org.jetbrains.kotlin.plugin.compose:org.jetbrains.kotlin.plugin.compose.gradle.plugin:$kotlin_version"
-        //provided 'de.robv.android.xposed:ap:82'
-        // NOTE: Do not place your application dependencies here; they belong
-        // in the individual module build.gradle files
     }
 }
 
 allprojects {
     repositories {
-        // maven{ url 'http://maven.aliyun.com/nexus/content/groups/public/'}
-        maven {
-            url 'https://jitpack.io'
-        }
         google()
         mavenCentral()
     }
 }
 
-task clean(type: Delete) {
-    delete rootProject.buildDir
+tasks.register('clean', Delete) {
+    delete rootProject.layout.buildDirectory
 }

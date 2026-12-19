@@ -1,1 +1,2 @@
-include ':app', ':krscript', ':common'
+rootProject.name = "vtools-fpslite"
+include ':fpslite'
