@@ -26,8 +26,10 @@ class MainActivity : Activity() {
     private lateinit var statusView: TextView
     private lateinit var toggleBtn: Button
     private lateinit var sourceBtn: Button
+    private lateinit var testBtn: Button
     private lateinit var diagView: TextView
     private lateinit var sessionsView: TextView
+    @Volatile private var testing = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,7 +70,7 @@ class MainActivity : Activity() {
         }
         root.addView(sourceBtn)
 
-        val testBtn = Button(this).apply {
+        testBtn = Button(this).apply {
             text = "Test FPS Source"
             setOnClickListener { onTestSources() }
         }
@@ -164,7 +166,7 @@ class MainActivity : Activity() {
     private fun onToggleOverlay() {
         if (FpsOverlayService.isRunning) {
             stopService(Intent(this, FpsOverlayService::class.java))
-            toggleBtn.postDelayed({ refreshUi() }, 200)
+            toggleBtn.postDelayed({ refreshUi() }, 150)
             return
         }
         if (!Settings.canDrawOverlays(this)) {
@@ -198,16 +200,24 @@ class MainActivity : Activity() {
     }
 
     private fun onTestSources() {
+        if (testing) return
+        testing = true
+        testBtn.isEnabled = false
         diagView.text = "Testing read-only root FPS sources..."
         Thread {
             val reader = FpsReader()
-            val report = try {
-                reader.testAllSources()
+            try {
+                reader.testAllSources { partial ->
+                    runOnUiThread {
+                        diagView.text = partial
+                    }
+                }
             } finally {
                 reader.close()
-            }
-            runOnUiThread {
-                diagView.text = report
+                testing = false
+                runOnUiThread {
+                    testBtn.isEnabled = true
+                }
             }
         }.start()
     }

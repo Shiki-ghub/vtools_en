@@ -1,14 +1,16 @@
 package com.omarea.fpslite
 
 import java.io.BufferedReader
-import java.io.BufferedWriter
 import java.io.Closeable
 import java.io.InputStreamReader
-import java.io.OutputStreamWriter
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Persistent root shell strictly restricted to an immutable READ-ONLY allowlist.
- * Arbitrary shell strings cannot be executed through this class.
+ * Strictly read-only root command runner with per-command timeout and non-blocking close().
+ * Uses `su -c <allowlisted_cmd>` with closed stdin so it never hangs on KernelSU/BakaSU
+ * interactive shells or blocking sysfs nodes, and never deadlocks the UI thread on stop.
  */
 class ReadOnlyRootShell : Closeable {
 
@@ -20,65 +22,91 @@ class ReadOnlyRootShell : Closeable {
         SF_LATENCY("dumpsys SurfaceFlinger --latency")
     }
 
-    private val lock = Any()
-    private var process: Process? = null
-    private var writer: BufferedWriter? = null
-    private var reader: BufferedReader? = null
+    data class ExecResult(
+        val output: String?,
+        val exitCode: Int,
+        val timedOut: Boolean = false,
+        val error: String? = null
+    )
 
-    private fun ensureOpen(): Boolean {
-        val current = process
-        if (current != null && isAlive(current) && writer != null && reader != null) {
-            return true
-        }
-        closeLocked()
-        return try {
-            val pb = ProcessBuilder("su")
-            pb.redirectErrorStream(true)
-            val p = pb.start()
-            process = p
-            writer = BufferedWriter(OutputStreamWriter(p.outputStream))
-            reader = BufferedReader(InputStreamReader(p.inputStream))
-            true
-        } catch (_: Exception) {
-            closeLocked()
-            false
+    private val closed = AtomicBoolean(false)
+    private val activeProcess = AtomicReference<Process?>(null)
+    @Volatile private var resolvedSuPath: String? = null
+
+    fun exec(command: AllowedCommand, timeoutMs: Long = DEFAULT_TIMEOUT_MS): String? {
+        val res = execDetailed(command, timeoutMs)
+        return if (!res.timedOut && res.error == null && res.exitCode == 0) {
+            res.output
+        } else {
+            null
         }
     }
 
-    private fun isAlive(p: Process): Boolean {
-        return try {
-            p.exitValue()
-            false
-        } catch (_: IllegalThreadStateException) {
-            true
+    fun execDetailed(command: AllowedCommand, timeoutMs: Long = DEFAULT_TIMEOUT_MS): ExecResult {
+        if (closed.get()) {
+            return ExecResult(null, -1, error = "closed")
         }
-    }
 
-    fun exec(command: AllowedCommand): String? {
-        synchronized(lock) {
-            if (!ensureOpen()) return null
-            return try {
-                val w = writer ?: return null
-                val r = reader ?: return null
-                w.write(command.cmd)
-                w.newLine()
-                w.write("echo $END_MARKER")
-                w.newLine()
-                w.flush()
+        val candidates = resolvedSuPath?.let { listOf(it) } ?: SU_CANDIDATES
+        var lastError: String? = null
 
-                val sb = StringBuilder()
-                while (true) {
-                    val line = r.readLine() ?: break
-                    if (line == END_MARKER) break
-                    if (sb.isNotEmpty()) sb.append('\n')
-                    sb.append(line)
+        for (suBin in candidates) {
+            if (closed.get()) return ExecResult(null, -1, error = "closed")
+            var process: Process? = null
+            try {
+                val pb = ProcessBuilder(suBin, "-c", command.cmd)
+                pb.redirectErrorStream(true)
+                process = pb.start()
+                activeProcess.set(process)
+
+                // Close stdin immediately so su/command never waits for interactive input
+                try {
+                    process.outputStream.close()
+                } catch (_: Exception) {
                 }
-                sb.toString().trim()
-            } catch (_: Exception) {
-                closeLocked()
-                null
+
+                // Read stdout/stderr in a tiny daemon thread so pipe buffer never fills up
+                val outBuf = StringBuilder()
+                val readerThread = Thread({
+                    try {
+                        BufferedReader(InputStreamReader(process.inputStream)).use { br ->
+                            val buf = CharArray(1024)
+                            var n: Int
+                            while (br.read(buf).also { n = it } != -1) {
+                                if (outBuf.length < MAX_OUTPUT_CHARS) {
+                                    outBuf.append(buf, 0, n)
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }, "fpslite-read").apply {
+                    isDaemon = true
+                    start()
+                }
+
+                val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+                if (!finished) {
+                    process.destroyForcibly()
+                    readerThread.join(150)
+                    return ExecResult(null, -1, timedOut = true, error = "TIMEOUT (${timeoutMs}ms)")
+                }
+
+                readerThread.join(250)
+                val code = process.exitValue()
+                resolvedSuPath = suBin
+                return ExecResult(outBuf.toString().trim(), code)
+            } catch (e: Exception) {
+                lastError = "${suBin}: ${e.message ?: e.javaClass.simpleName}"
+                process?.destroyForcibly()
+            } finally {
+                if (process != null) {
+                    activeProcess.compareAndSet(process, null)
+                }
             }
         }
+
+        return ExecResult(null, -1, error = lastError ?: "su not found")
     }
 
     fun hasRoot(): Boolean {
@@ -87,26 +115,16 @@ class ReadOnlyRootShell : Closeable {
     }
 
     override fun close() {
-        synchronized(lock) {
-            closeLocked()
-        }
-    }
-
-    private fun closeLocked() {
+        closed.set(true)
         try {
-            writer?.write("exit\n")
-            writer?.flush()
+            activeProcess.getAndSet(null)?.destroyForcibly()
         } catch (_: Exception) {
         }
-        try { writer?.close() } catch (_: Exception) {}
-        try { reader?.close() } catch (_: Exception) {}
-        try { process?.destroy() } catch (_: Exception) {}
-        writer = null
-        reader = null
-        process = null
     }
 
     companion object {
-        private const val END_MARKER = "__FPSLITE_RO_EOF__"
+        private const val DEFAULT_TIMEOUT_MS = 1200L
+        private const val MAX_OUTPUT_CHARS = 16_384
+        private val SU_CANDIDATES = listOf("su", "/system/bin/su", "/sbin/su", "/vendor/bin/su")
     }
 }

@@ -250,13 +250,17 @@ class FpsOverlayService : Service() {
                 }
 
                 val fps = reader.readFps()
+                if (!running) break
+
                 if (fps != null && recorder.isRecording) {
                     recorder.addSample(fps)
                 }
 
                 val recordingNow = recorder.isRecording
                 mainHandler.post {
-                    updateOverlayText(fps, recordingNow)
+                    if (running) {
+                        updateOverlayText(fps, recordingNow)
+                    }
                 }
 
                 try {
@@ -290,18 +294,9 @@ class FpsOverlayService : Service() {
 
     override fun onDestroy() {
         running = false
-        pollThread?.interrupt()
-        pollThread = null
+        isRunning = false
 
-        if (recorder.isRecording) {
-            recorder.stop()?.let { store.appendSession(it) }
-        }
-        reader.close()
-
-        try {
-            unregisterReceiver(screenReceiver)
-        } catch (_: Exception) {
-        }
+        // Remove UI first so stopping feels instant and never ANRs
         overlayView?.let {
             try {
                 windowManager.removeView(it)
@@ -309,7 +304,21 @@ class FpsOverlayService : Service() {
             }
         }
         overlayView = null
-        isRunning = false
+
+        try {
+            unregisterReceiver(screenReceiver)
+        } catch (_: Exception) {
+        }
+
+        if (recorder.isRecording) {
+            recorder.stop()?.let { store.appendSession(it) }
+        }
+
+        // Non-blocking teardown of active su process + poll thread
+        reader.close()
+        pollThread?.interrupt()
+        pollThread = null
+
         super.onDestroy()
     }
 

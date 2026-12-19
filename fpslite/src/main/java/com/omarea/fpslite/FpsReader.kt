@@ -12,8 +12,7 @@ enum class FpsSource(val label: String) {
 }
 
 /**
- * Lightweight FPS reader using strictly read-only root commands.
- * Reuses a single persistent su shell to avoid per-second fork overhead.
+ * Lightweight FPS reader using strictly read-only root commands with timeout protection.
  */
 class FpsReader(private val shell: ReadOnlyRootShell = ReadOnlyRootShell()) : Closeable {
 
@@ -88,11 +87,18 @@ class FpsReader(private val shell: ReadOnlyRootShell = ReadOnlyRootShell()) : Cl
         return if (value in 0f..240f) value else null
     }
 
-    private fun parseSf1013Counter(raw: String): Long? {
-        val open = raw.indexOf('(')
-        if (open < 0 || open + 9 > raw.length) return null
-        val hex = raw.substring(open + 1, open + 9).trim()
-        return hex.toLongOrNull(16)
+    internal fun parseSf1013Counter(raw: String): Long? {
+        // Format A (multiline hex dump): "0x00000000: 0001a2b3 '...'"
+        val multi = SF_HEX_DUMP_REGEX.find(raw)
+        if (multi != null) {
+            return multi.groupValues[1].toLongOrNull(16)
+        }
+        // Format B (single-line Parcel): "Result: Parcel(0001a2b3    '....')"
+        val single = SF_PARCEL_REGEX.find(raw)
+        if (single != null) {
+            return single.groupValues[1].toLongOrNull(16)
+        }
+        return null
     }
 
     private fun readSf1013Fps(): Float? {
@@ -149,29 +155,50 @@ class FpsReader(private val shell: ReadOnlyRootShell = ReadOnlyRootShell()) : Cl
         return if (fps in 0f..240f) fps else null
     }
 
-    fun testAllSources(): String {
+    private fun formatResult(res: ReadOnlyRootShell.ExecResult): String {
+        if (res.timedOut) return "TIMEOUT"
+        if (res.error != null) return "ERR (${res.error})"
+        if (res.exitCode != 0) {
+            val detail = res.output?.take(80)?.ifEmpty { "no output" } ?: "no output"
+            return "EXIT ${res.exitCode}: $detail"
+        }
+        return res.output?.ifEmpty { "(empty)" } ?: "N/A"
+    }
+
+    fun testAllSources(onProgress: ((String) -> Unit)? = null): String {
         val sb = StringBuilder()
-        val idOut = shell.exec(ReadOnlyRootShell.AllowedCommand.CHECK_ID)
-        sb.appendLine("Root (id): ${idOut ?: "FAILED"}")
-        sb.appendLine()
 
-        val drm = shell.exec(ReadOnlyRootShell.AllowedCommand.CAT_DRM_SDE)
-        sb.appendLine("[1] DRM SDE: ${drm?.ifEmpty { "(empty)" } ?: "N/A"}")
+        val idRes = shell.execDetailed(ReadOnlyRootShell.AllowedCommand.CHECK_ID, 2000L)
+        sb.appendLine("Root (id): ${formatResult(idRes)}")
+        onProgress?.invoke(sb.toString())
 
-        val fb0 = shell.exec(ReadOnlyRootShell.AllowedCommand.CAT_FB0)
-        sb.appendLine("[2] FB0: ${fb0?.ifEmpty { "(empty)" } ?: "N/A"}")
+        val drmRes = shell.execDetailed(ReadOnlyRootShell.AllowedCommand.CAT_DRM_SDE, 1500L)
+        sb.appendLine("[1] DRM SDE: ${formatResult(drmRes)}")
+        onProgress?.invoke(sb.toString())
 
-        val sf1 = shell.exec(ReadOnlyRootShell.AllowedCommand.SF_CALL_1013)
-        sb.appendLine("[3] SF 1013: ${sf1?.ifEmpty { "(empty)" } ?: "N/A"}")
+        val fb0Res = shell.execDetailed(ReadOnlyRootShell.AllowedCommand.CAT_FB0, 1500L)
+        sb.appendLine("[2] FB0: ${formatResult(fb0Res)}")
+        onProgress?.invoke(sb.toString())
 
-        val lat = shell.exec(ReadOnlyRootShell.AllowedCommand.SF_LATENCY)
-        val latLines = lat?.lines()?.size ?: 0
-        sb.appendLine("[4] SF Latency: $latLines lines")
+        val sf1Res = shell.execDetailed(ReadOnlyRootShell.AllowedCommand.SF_CALL_1013, 1500L)
+        val parsed = sf1Res.output?.let { parseSf1013Counter(it) }
+        sb.appendLine("[3] SF 1013: ${formatResult(sf1Res)}${if (parsed != null) " -> $parsed" else ""}")
+        onProgress?.invoke(sb.toString())
+
+        val latRes = shell.execDetailed(ReadOnlyRootShell.AllowedCommand.SF_LATENCY, 1500L)
+        val latInfo = if (!latRes.timedOut && latRes.error == null && latRes.exitCode == 0) {
+            val lineCount = latRes.output?.lines()?.count { it.isNotBlank() } ?: 0
+            "$lineCount lines"
+        } else {
+            formatResult(latRes)
+        }
+        sb.appendLine("[4] SF Latency: $latInfo")
 
         resolvedAutoSource = null
         val detected = detectSource()
         sb.appendLine()
         sb.appendLine("Auto-detected: ${detected?.label ?: "None"}")
+        onProgress?.invoke(sb.toString())
         return sb.toString()
     }
 
@@ -182,5 +209,7 @@ class FpsReader(private val shell: ReadOnlyRootShell = ReadOnlyRootShell()) : Cl
     companion object {
         private val FLOAT_REGEX = Regex("\\d+(?:\\.\\d+)?")
         private val WHITESPACE_REGEX = Regex("\\s+")
+        private val SF_HEX_DUMP_REGEX = Regex("0x[0-9a-fA-F]+:\\s*([0-9a-fA-F]{1,8})")
+        private val SF_PARCEL_REGEX = Regex("Parcel\\(\\s*([0-9a-fA-F]{1,8})")
     }
 }
